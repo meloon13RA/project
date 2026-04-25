@@ -1,0 +1,1284 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <math.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+
+// ==================================================
+// PROYECTO GRUPO 04
+// Excentricidad / rotor o eje pandeado
+// ESP32-S3 + MPU6050 + Hall RPM + WebSocket
+// ==================================================
+
+// ==================================================
+// WIFI DEL ESP32
+// ==================================================
+const char* ssid = "ESP32_GRUPO04";
+const char* password = "12345678";
+
+WebServer server(80);
+WebSocketsServer webSocket = WebSocketsServer(81);
+
+// ==================================================
+// PINES
+// ==================================================
+// MPU6050
+#define SDA_PIN 8
+#define SCL_PIN 9
+
+// Sensor Hall para RPM
+#define HALL_PIN 4
+const int pulsesPerRevolution = 1;
+
+// ==================================================
+// MPU6050
+// ==================================================
+const uint8_t MPU_ADDR = 0x68;
+
+// Rango acelerómetro ±8g
+const float ACCEL_SCALE = 4096.0;
+
+// Frecuencia de muestreo
+const uint16_t SAMPLE_HZ = 500;
+const unsigned long SAMPLE_PERIOD_US = 1000000UL / SAMPLE_HZ;
+
+// Bloque para FFT
+// 256 muestras a 500 Hz = 0.512 s por bloque.
+// Resolución aproximada = 500 / 256 = 1.95 Hz.
+const uint16_t BLOCK_N = 256;
+
+// ==================================================
+// CALIBRACIÓN
+// ==================================================
+float offX = 0.0;
+float offY = 0.0;
+float offZ = 0.0;
+
+// ==================================================
+// BUFFERS DE SEÑAL
+// X = axial
+// Y = radial horizontal
+// Z = radial vertical
+// ==================================================
+float blockX[BLOCK_N];
+float blockY[BLOCK_N];
+float blockZ[BLOCK_N];
+
+uint16_t sampleIndex = 0;
+
+// ==================================================
+// VARIABLES DE CÁLCULO
+// ==================================================
+float lastRmsX = 0.0;
+float lastRmsY = 0.0;
+float lastRmsZ = 0.0;
+
+float lastPtpX = 0.0;
+float lastPtpY = 0.0;
+float lastPtpZ = 0.0;
+
+float lastRmsVector = 0.0;
+
+// ==================================================
+// RPM POR HALL
+// ==================================================
+volatile unsigned long hallPulses = 0;
+volatile unsigned long lastHallMicros = 0;
+
+const unsigned long HALL_DEBOUNCE_US = 2000;
+
+unsigned long lastRPMTime = 0;
+unsigned long lastPulseCount = 0;
+float lastRPM = 0.0;
+
+// ==================================================
+// HTML DASHBOARD
+// ==================================================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Grupo 04 - Vibraciones en Tiempo Real</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<style>
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #0f172a;
+    color: #e5e7eb;
+  }
+
+  header {
+    background: #020617;
+    padding: 18px;
+    text-align: center;
+    border-bottom: 1px solid #1e293b;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 24px;
+  }
+
+  .subtitle {
+    margin-top: 6px;
+    color: #94a3b8;
+    font-size: 14px;
+  }
+
+  .container {
+    width: 96%;
+    max-width: 1300px;
+    margin: 20px auto;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  .card {
+    background: #1e293b;
+    border-radius: 18px;
+    padding: 16px;
+    box-shadow: 0 8px 18px rgba(0,0,0,0.25);
+  }
+
+  .label {
+    color: #94a3b8;
+    font-size: 13px;
+    margin-bottom: 7px;
+  }
+
+  .value {
+    color: #38bdf8;
+    font-size: 26px;
+    font-weight: bold;
+  }
+
+  .unit {
+    font-size: 12px;
+    color: #cbd5e1;
+  }
+
+  .section-title {
+    margin-top: 24px;
+    margin-bottom: 10px;
+    font-size: 19px;
+    color: #f8fafc;
+  }
+
+  .chart-card {
+    background: #1e293b;
+    border-radius: 18px;
+    padding: 14px;
+    margin-bottom: 18px;
+  }
+
+  canvas {
+    width: 100%;
+    height: 310px;
+    background: #020617;
+    border-radius: 12px;
+  }
+
+  .status-box {
+    background: #1e293b;
+    border-radius: 18px;
+    padding: 16px;
+    margin-bottom: 18px;
+  }
+
+  .status-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .status-pill {
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: #334155;
+    font-weight: bold;
+  }
+
+  .ok {
+    color: #22c55e;
+  }
+
+  .warning {
+    color: #facc15;
+  }
+
+  .danger {
+    color: #ef4444;
+  }
+
+  .info {
+    background: #111827;
+    border-left: 4px solid #38bdf8;
+    color: #cbd5e1;
+    border-radius: 12px;
+    padding: 14px;
+    line-height: 1.5;
+    font-size: 14px;
+    margin-bottom: 18px;
+  }
+
+  input {
+    background: #020617;
+    color: #e5e7eb;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 8px;
+    width: 120px;
+  }
+
+  .small {
+    color: #94a3b8;
+    font-size: 12px;
+    margin-top: 6px;
+  }
+</style>
+</head>
+
+<body>
+
+<header>
+  <h1>Grupo 04 - Monitor de Vibración en Tiempo Real</h1>
+  <div class="subtitle">Excentricidad y rotor/eje pandeado - ESP32 + MPU6050 + Hall + WebSocket</div>
+</header>
+
+<div class="container">
+
+  <div class="status-box">
+    <div class="status-line">
+      <div>
+        <b>Conexión:</b> <span id="connection">Conectando WebSocket...</span>
+        <div class="small">Conectarse al Wi-Fi ESP32_GRUPO04 y abrir http://192.168.4.1</div>
+      </div>
+      <div class="status-pill" id="diagnostico">Esperando datos...</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">RPM medida</div>
+      <div class="value" id="rpm">0.0</div>
+      <div class="unit">rev/min</div>
+    </div>
+
+    <div class="card">
+      <div class="label">RPM manual opcional</div>
+      <input id="manualRpm" type="number" value="0" min="0" step="1">
+      <div class="small">Solo para pruebas si el Hall todavía no está conectado.</div>
+    </div>
+
+    <div class="card">
+      <div class="label">1X</div>
+      <div class="value" id="f1x">0.00</div>
+      <div class="unit">Hz</div>
+    </div>
+
+    <div class="card">
+      <div class="label">2X</div>
+      <div class="value" id="f2x">0.00</div>
+      <div class="unit">Hz</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Frecuencia dominante</div>
+      <div class="value" id="fdom">---</div>
+      <div class="unit">Hz</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">RMS Vectorial</div>
+      <div class="value" id="rmsVector">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">RMS X - axial</div>
+      <div class="value" id="rmsX">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">RMS Y - radial horizontal</div>
+      <div class="value" id="rmsY">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">RMS Z - radial vertical</div>
+      <div class="value" id="rmsZ">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <div class="label">Pico a pico X</div>
+      <div class="value" id="ptpX">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Pico a pico Y</div>
+      <div class="value" id="ptpY">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Pico a pico Z</div>
+      <div class="value" id="ptpZ">0.00000</div>
+      <div class="unit">g</div>
+    </div>
+
+    <div class="card">
+      <div class="label">Eje usado para FFT</div>
+      <div class="value" id="axisFFT">---</div>
+      <div class="unit">radial dominante</div>
+    </div>
+  </div>
+
+  <div class="section-title">Señal temporal radial</div>
+  <div class="chart-card">
+    <canvas id="timeChart" width="1100" height="310"></canvas>
+  </div>
+
+  <div class="section-title">Espectro FFT radial</div>
+  <div class="chart-card">
+    <canvas id="fftChart" width="1100" height="310"></canvas>
+  </div>
+
+  <div class="info">
+    <b>Referencia del montaje:</b><br>
+    X = axial, paralelo al eje de la chumacera.<br>
+    Y = radial horizontal, perpendicular al eje.<br>
+    Z = radial vertical, perpendicular al plano de la protoboard.<br><br>
+
+    <b>Criterio Grupo 04:</b><br>
+    Excentricidad: se espera 1X dominante.<br>
+    Eje pandeado: 1X si el pandeo está cerca del centro; 2X si está cerca del rodamiento.<br><br>
+
+    <b>Nota:</b> La RPM manual solo sirve para ubicar las marcas 1X y 2X. Para validar el proyecto debe usarse RPM real con el sensor Hall.
+  </div>
+
+</div>
+
+<script>
+let ws;
+let lastData = null;
+
+// Umbrales experimentales según tus pruebas quietas.
+// Tu ruido base anda alrededor de 0.004 g.
+const RMS_REST_THRESHOLD = 0.008;
+const RMS_ANALYSIS_THRESHOLD = 0.012;
+const MIN_DOMINANT_AMP = 0.0005;
+
+let fdomFiltered = 0;
+let fdomInitialized = false;
+
+const timeCanvas = document.getElementById("timeChart");
+const fftCanvas = document.getElementById("fftChart");
+const timeCtx = timeCanvas.getContext("2d");
+const fftCtx = fftCanvas.getContext("2d");
+
+function connectWebSocket() {
+  const gateway = "ws://" + window.location.hostname + ":81/";
+  ws = new WebSocket(gateway);
+
+  ws.onopen = function() {
+    document.getElementById("connection").textContent = "WebSocket conectado";
+  };
+
+  ws.onclose = function() {
+    document.getElementById("connection").textContent = "WebSocket desconectado. Reintentando...";
+    setTimeout(connectWebSocket, 2000);
+  };
+
+  ws.onerror = function() {
+    document.getElementById("connection").textContent = "Error de WebSocket";
+  };
+
+  ws.onmessage = function(event) {
+    try {
+      const data = JSON.parse(event.data);
+      lastData = data;
+      processData(data);
+    } catch(e) {
+      console.log("Error procesando JSON:", e);
+      console.log(event.data);
+    }
+  };
+}
+
+function setText(id, value) {
+  document.getElementById(id).textContent = value;
+}
+
+function drawBaseChart(ctx, canvas, title, yLabel) {
+  const w = canvas.width;
+  const h = canvas.height;
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#020617";
+  ctx.fillRect(0, 0, w, h);
+
+  const left = 60;
+  const right = 25;
+  const top = 30;
+  const bottom = 38;
+  const plotW = w - left - right;
+  const plotH = h - top - bottom;
+
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(left, top);
+  ctx.lineTo(left, h - bottom);
+  ctx.lineTo(w - right, h - bottom);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#1e293b";
+  for (let i = 0; i <= 5; i++) {
+    let y = top + (plotH / 5) * i;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(w - right, y);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#e5e7eb";
+  ctx.font = "14px Arial";
+  ctx.fillText(title, left, 18);
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "12px Arial";
+  ctx.fillText(yLabel, 10, 18);
+
+  return {left, right, top, bottom, plotW, plotH};
+}
+
+function drawTimeChart(sigY, sigZ, fs) {
+  const ctx = timeCtx;
+  const canvas = timeCanvas;
+  const area = drawBaseChart(ctx, canvas, "Señal temporal Y/Z [g]", "g");
+
+  const w = canvas.width;
+  const h = canvas.height;
+
+  let maxAbs = 0.001;
+
+  for (let i = 0; i < sigY.length; i++) {
+    maxAbs = Math.max(maxAbs, Math.abs(sigY[i]), Math.abs(sigZ[i]));
+  }
+
+  maxAbs *= 1.2;
+  if (maxAbs < 0.01) maxAbs = 0.01;
+
+  const zeroY = area.top + area.plotH / 2;
+
+  ctx.strokeStyle = "#334155";
+  ctx.beginPath();
+  ctx.moveTo(area.left, zeroY);
+  ctx.lineTo(w - area.right, zeroY);
+  ctx.stroke();
+
+  function plotSignal(data, color) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+
+    for (let i = 0; i < data.length; i++) {
+      let x = area.left + (i / (data.length - 1)) * area.plotW;
+      let y = zeroY - (data[i] / maxAbs) * (area.plotH / 2);
+
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+
+    ctx.stroke();
+  }
+
+  plotSignal(sigY, "#22c55e");
+  plotSignal(sigZ, "#facc15");
+
+  ctx.fillStyle = "#22c55e";
+  ctx.fillText("Y radial horizontal", area.left + 10, h - 12);
+
+  ctx.fillStyle = "#facc15";
+  ctx.fillText("Z radial vertical", area.left + 175, h - 12);
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.fillText("Ventana: " + (sigY.length / fs).toFixed(3) + " s", w - 180, h - 12);
+}
+
+function fftReal(signal) {
+  const N = signal.length;
+  let real = new Array(N);
+  let imag = new Array(N).fill(0);
+
+  let mean = 0;
+  for (let i = 0; i < N; i++) {
+    mean += signal[i];
+  }
+  mean /= N;
+
+  for (let i = 0; i < N; i++) {
+    const hann = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (N - 1)));
+    real[i] = (signal[i] - mean) * hann;
+  }
+
+  let j = 0;
+  for (let i = 1; i < N; i++) {
+    let bit = N >> 1;
+
+    while (j & bit) {
+      j ^= bit;
+      bit >>= 1;
+    }
+
+    j ^= bit;
+
+    if (i < j) {
+      let tr = real[i];
+      real[i] = real[j];
+      real[j] = tr;
+
+      let ti = imag[i];
+      imag[i] = imag[j];
+      imag[j] = ti;
+    }
+  }
+
+  for (let len = 2; len <= N; len <<= 1) {
+    const angle = -2 * Math.PI / len;
+    const wlenR = Math.cos(angle);
+    const wlenI = Math.sin(angle);
+
+    for (let i = 0; i < N; i += len) {
+      let wr = 1;
+      let wi = 0;
+
+      for (let k = 0; k < len / 2; k++) {
+        const uR = real[i + k];
+        const uI = imag[i + k];
+
+        const vR = real[i + k + len / 2] * wr - imag[i + k + len / 2] * wi;
+        const vI = real[i + k + len / 2] * wi + imag[i + k + len / 2] * wr;
+
+        real[i + k] = uR + vR;
+        imag[i + k] = uI + vI;
+
+        real[i + k + len / 2] = uR - vR;
+        imag[i + k + len / 2] = uI - vI;
+
+        const nextWr = wr * wlenR - wi * wlenI;
+        const nextWi = wr * wlenI + wi * wlenR;
+
+        wr = nextWr;
+        wi = nextWi;
+      }
+    }
+  }
+
+  let mag = [];
+
+  for (let i = 0; i < N / 2; i++) {
+    mag.push(Math.sqrt(real[i] * real[i] + imag[i] * imag[i]) / (N / 2));
+  }
+
+  return mag;
+}
+
+function nearestBin(freq, fs, N) {
+  const bin = Math.round(freq * N / fs);
+
+  if (bin < 0) return 0;
+  if (bin >= N / 2) return N / 2 - 1;
+
+  return bin;
+}
+
+function drawFFTChart(mag, fs, f1, f2, fdom) {
+  const ctx = fftCtx;
+  const canvas = fftCanvas;
+
+  const area = drawBaseChart(ctx, canvas, "FFT / Espectro radial [g]", "g");
+
+  const w = canvas.width;
+  const h = canvas.height;
+  const N2 = mag.length;
+
+  let maxMag = 0.0001;
+
+  for (let i = 1; i < N2; i++) {
+    if (mag[i] > maxMag) maxMag = mag[i];
+  }
+
+  maxMag *= 1.25;
+
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+
+  for (let i = 1; i < N2; i++) {
+    let x = area.left + (i / (N2 - 1)) * area.plotW;
+    let y = area.top + area.plotH - (mag[i] / maxMag) * area.plotH;
+
+    if (i === 1) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+
+  ctx.stroke();
+
+  function marker(freq, color, label) {
+    if (freq <= 0 || freq > fs / 2) return;
+
+    let x = area.left + (freq / (fs / 2)) * area.plotW;
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x, area.top);
+    ctx.lineTo(x, h - area.bottom);
+    ctx.stroke();
+
+    ctx.fillStyle = color;
+    ctx.font = "12px Arial";
+    ctx.fillText(label + " " + freq.toFixed(1) + " Hz", x + 5, area.top + 15);
+  }
+
+  marker(f1, "#22c55e", "1X");
+  marker(f2, "#facc15", "2X");
+
+  if (fdom > 0) {
+    marker(fdom, "#f43f5e", "Dom");
+  }
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "12px Arial";
+  ctx.fillText("0 Hz", area.left, h - 12);
+  ctx.fillText((fs / 2).toFixed(0) + " Hz", w - 80, h - 12);
+}
+
+function classifyPattern(f1, f2, fdom, amp1, amp2, rpmUsed, rpmReal, rmsVector) {
+  const diag = document.getElementById("diagnostico");
+
+  if (rmsVector < RMS_REST_THRESHOLD) {
+    if (rpmReal <= 0 && rpmUsed > 0) {
+      diag.textContent = "Reposo: RPM manual activa, pero no hay vibración real suficiente";
+    } else {
+      diag.textContent = "Reposo: ruido base del sensor";
+    }
+
+    diag.className = "status-pill ok";
+    return;
+  }
+
+  if (rpmUsed <= 0) {
+    diag.textContent = "Vibración detectada, pero falta RPM para identificar 1X/2X";
+    diag.className = "status-pill warning";
+    return;
+  }
+
+  if (fdom <= 0) {
+    diag.textContent = "Vibración baja: espectro sin dominante clara";
+    diag.className = "status-pill warning";
+    return;
+  }
+
+  const closeTo1X = Math.abs(fdom - f1) <= Math.max(1.5, f1 * 0.15);
+  const closeTo2X = Math.abs(fdom - f2) <= Math.max(1.5, f2 * 0.15);
+
+  if (rpmReal <= 0 && rpmUsed > 0) {
+    if (closeTo1X || closeTo2X) {
+      diag.textContent = "RPM manual: patrón provisional. Validar con Hall";
+      diag.className = "status-pill warning";
+      return;
+    }
+  }
+
+  if (closeTo2X && amp2 > amp1 * 1.15) {
+    diag.textContent = "Posible eje pandeado cerca del rodamiento: 2X dominante";
+    diag.className = "status-pill danger";
+  } else if (closeTo1X && amp1 >= amp2 * 0.8) {
+    diag.textContent = "Compatible con excentricidad o pandeo central: 1X dominante";
+    diag.className = "status-pill warning";
+  } else if (amp2 > amp1) {
+    diag.textContent = "Componente 2X relevante: revisar posible pandeo";
+    diag.className = "status-pill warning";
+  } else {
+    diag.textContent = "Patrón no concluyente: comparar sano vs falla";
+    diag.className = "status-pill warning";
+  }
+}
+
+function processData(data) {
+  const sigY = data.y;
+  const sigZ = data.z;
+  const fs = data.fs;
+
+  setText("rpm", data.rpm.toFixed(1));
+  setText("rmsX", data.rmsX.toFixed(5));
+  setText("rmsY", data.rmsY.toFixed(5));
+  setText("rmsZ", data.rmsZ.toFixed(5));
+  setText("rmsVector", data.rmsVector.toFixed(5));
+
+  setText("ptpX", data.ptpX.toFixed(5));
+  setText("ptpY", data.ptpY.toFixed(5));
+  setText("ptpZ", data.ptpZ.toFixed(5));
+
+  drawTimeChart(sigY, sigZ, fs);
+
+  let selectedSignal;
+  let axisName;
+
+  if (data.rmsZ >= data.rmsY) {
+    selectedSignal = sigZ;
+    axisName = "Z";
+  } else {
+    selectedSignal = sigY;
+    axisName = "Y";
+  }
+
+  setText("axisFFT", axisName);
+
+  const mag = fftReal(selectedSignal);
+
+  let manualRpm = parseFloat(document.getElementById("manualRpm").value);
+
+  if (isNaN(manualRpm)) {
+    manualRpm = 0;
+  }
+
+  let rpmUsed = data.rpm;
+
+  if (rpmUsed <= 0 && manualRpm > 0) {
+    rpmUsed = manualRpm;
+  }
+
+  const f1 = rpmUsed / 60.0;
+  const f2 = 2.0 * f1;
+
+  setText("f1x", f1.toFixed(2));
+  setText("f2x", f2.toFixed(2));
+
+  const bin1 = nearestBin(f1, fs, selectedSignal.length);
+  const bin2 = nearestBin(f2, fs, selectedSignal.length);
+
+  const amp1 = mag[bin1] || 0;
+  const amp2 = mag[bin2] || 0;
+
+  if (data.rmsVector < RMS_REST_THRESHOLD) {
+    setText("fdom", "---");
+    drawFFTChart(mag, fs, f1, f2, 0);
+    classifyPattern(f1, f2, 0, amp1, amp2, rpmUsed, data.rpm, data.rmsVector);
+    return;
+  }
+
+  let domBin = 2;
+  let domAmp = 0;
+
+  for (let i = 2; i < mag.length; i++) {
+    if (mag[i] > domAmp) {
+      domAmp = mag[i];
+      domBin = i;
+    }
+  }
+
+  let fdomRaw = domBin * fs / selectedSignal.length;
+
+  if (domAmp < MIN_DOMINANT_AMP || data.rmsVector < RMS_ANALYSIS_THRESHOLD) {
+    setText("fdom", "---");
+    drawFFTChart(mag, fs, f1, f2, 0);
+    classifyPattern(f1, f2, 0, amp1, amp2, rpmUsed, data.rpm, data.rmsVector);
+    return;
+  }
+
+  if (!fdomInitialized) {
+    fdomFiltered = fdomRaw;
+    fdomInitialized = true;
+  } else {
+    fdomFiltered = 0.75 * fdomFiltered + 0.25 * fdomRaw;
+  }
+
+  const fdom = fdomFiltered;
+
+  setText("fdom", fdom.toFixed(2));
+
+  drawFFTChart(mag, fs, f1, f2, fdom);
+  classifyPattern(f1, f2, fdom, amp1, amp2, rpmUsed, data.rpm, data.rmsVector);
+}
+
+connectWebSocket();
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ==================================================
+// INTERRUPCIÓN HALL
+// ==================================================
+void IRAM_ATTR hallISR() {
+  unsigned long now = micros();
+
+  if (now - lastHallMicros > HALL_DEBOUNCE_US) {
+    hallPulses++;
+    lastHallMicros = now;
+  }
+}
+
+// ==================================================
+// MPU6050: ESCRIBIR REGISTRO
+// ==================================================
+void writeMPU(uint8_t reg, uint8_t data) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(data);
+  Wire.endTransmission(true);
+}
+
+// ==================================================
+// MPU6050: LEER ACELERÓMETRO
+// ==================================================
+bool readAccelRaw(int16_t &ax, int16_t &ay, int16_t &az) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+
+  uint8_t bytesRead = Wire.requestFrom((uint8_t)MPU_ADDR, (uint8_t)6, (uint8_t)true);
+
+  if (bytesRead < 6) {
+    return false;
+  }
+
+  ax = (int16_t)((Wire.read() << 8) | Wire.read());
+  ay = (int16_t)((Wire.read() << 8) | Wire.read());
+  az = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  return true;
+}
+
+// ==================================================
+// INICIALIZAR MPU6050
+// ==================================================
+void initMPU6050() {
+  // Despertar MPU6050
+  writeMPU(0x6B, 0x00);
+  delay(100);
+
+  // Reloj: PLL con giroscopio Z
+  writeMPU(0x6B, 0x03);
+
+  // DLPF: aproximadamente 94 Hz
+  writeMPU(0x1A, 0x02);
+
+  // Sample rate:
+  // Con DLPF activo, base aproximada 1 kHz
+  // 1 kHz / (1 + 1) = 500 Hz
+  writeMPU(0x19, 0x01);
+
+  // Acelerómetro ±8g
+  writeMPU(0x1C, 0x10);
+}
+
+// ==================================================
+// VERIFICAR MPU6050
+// ==================================================
+bool checkMPU6050() {
+  Wire.beginTransmission(MPU_ADDR);
+  byte error = Wire.endTransmission();
+  return error == 0;
+}
+
+// ==================================================
+// CALIBRAR MPU6050
+// ==================================================
+void calibrateMPU6050() {
+  Serial.println("Calibrando MPU6050...");
+  Serial.println("Mantenga sensor quieto y motor apagado.");
+
+  const int N = 1000;
+
+  long sx = 0;
+  long sy = 0;
+  long sz = 0;
+
+  int16_t ax, ay, az;
+  int validSamples = 0;
+
+  for (int i = 0; i < N; i++) {
+    if (readAccelRaw(ax, ay, az)) {
+      sx += ax;
+      sy += ay;
+      sz += az;
+      validSamples++;
+    }
+
+    delay(3);
+  }
+
+  if (validSamples == 0) {
+    Serial.println("ERROR: no se pudo calibrar.");
+    return;
+  }
+
+  offX = sx / (float)validSamples;
+  offY = sy / (float)validSamples;
+  offZ = sz / (float)validSamples;
+
+  Serial.println("Calibracion terminada.");
+  Serial.print("Offset X: ");
+  Serial.println(offX);
+  Serial.print("Offset Y: ");
+  Serial.println(offY);
+  Serial.print("Offset Z: ");
+  Serial.println(offZ);
+}
+
+// ==================================================
+// REINICIAR BLOQUE
+// ==================================================
+void resetBlock() {
+  sampleIndex = 0;
+}
+
+// ==================================================
+// ACTUALIZAR RPM
+// ==================================================
+void updateRPM() {
+  unsigned long now = millis();
+  unsigned long elapsed = now - lastRPMTime;
+
+  if (elapsed >= 250) {
+    noInterrupts();
+    unsigned long pulsesNow = hallPulses;
+    interrupts();
+
+    unsigned long deltaPulses = pulsesNow - lastPulseCount;
+
+    if (elapsed > 0) {
+      lastRPM = (deltaPulses * 60000.0) / (elapsed * pulsesPerRevolution);
+    }
+
+    lastPulseCount = pulsesNow;
+    lastRPMTime = now;
+  }
+}
+
+// ==================================================
+// AÑADIR ARRAY JSON
+// ==================================================
+void appendArrayJSON(String &json, const char* name, float* data, uint16_t n) {
+  json += ",\"";
+  json += name;
+  json += "\":[";
+
+  for (uint16_t i = 0; i < n; i++) {
+    json += String(data[i], 5);
+
+    if (i < n - 1) {
+      json += ",";
+    }
+  }
+
+  json += "]";
+}
+
+// ==================================================
+// CREAR JSON
+// ==================================================
+String makeJSON() {
+  String json;
+  json.reserve(16000);
+
+  json += "{";
+
+  json += "\"t\":";
+  json += millis();
+
+  json += ",\"fs\":";
+  json += SAMPLE_HZ;
+
+  json += ",\"n\":";
+  json += BLOCK_N;
+
+  json += ",\"rpm\":";
+  json += String(lastRPM, 2);
+
+  json += ",\"rmsX\":";
+  json += String(lastRmsX, 5);
+
+  json += ",\"rmsY\":";
+  json += String(lastRmsY, 5);
+
+  json += ",\"rmsZ\":";
+  json += String(lastRmsZ, 5);
+
+  json += ",\"ptpX\":";
+  json += String(lastPtpX, 5);
+
+  json += ",\"ptpY\":";
+  json += String(lastPtpY, 5);
+
+  json += ",\"ptpZ\":";
+  json += String(lastPtpZ, 5);
+
+  json += ",\"rmsVector\":";
+  json += String(lastRmsVector, 5);
+
+  // Se envían las señales radiales para graficar tiempo y FFT.
+  appendArrayJSON(json, "y", blockY, BLOCK_N);
+  appendArrayJSON(json, "z", blockZ, BLOCK_N);
+
+  json += "}";
+
+  return json;
+}
+
+// ==================================================
+// WEBSOCKET EVENTOS
+// ==================================================
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      Serial.print("Cliente WebSocket conectado: ");
+      Serial.println(num);
+      break;
+
+    case WStype_DISCONNECTED:
+      Serial.print("Cliente WebSocket desconectado: ");
+      Serial.println(num);
+      break;
+
+    case WStype_TEXT:
+      break;
+
+    default:
+      break;
+  }
+}
+
+// ==================================================
+// WIFI Y SERVIDOR
+// ==================================================
+void setupWiFiAndServer() {
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+
+  IPAddress IP = WiFi.softAPIP();
+
+  Serial.println();
+  Serial.println("======================================");
+  Serial.println("RED WIFI CREADA");
+  Serial.print("SSID: ");
+  Serial.println(ssid);
+  Serial.print("Password: ");
+  Serial.println(password);
+  Serial.print("IP: ");
+  Serial.println(IP);
+  Serial.println("Abrir: http://192.168.4.1");
+  Serial.println("======================================");
+
+  server.on("/", []() {
+    server.send_P(200, "text/html", INDEX_HTML);
+  });
+
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+}
+
+// ==================================================
+// SETUP
+// ==================================================
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+
+  Serial.println();
+  Serial.println("======================================");
+  Serial.println("GRUPO 04 - MONITOR DE VIBRACION");
+  Serial.println("Excentricidad / eje pandeado");
+  Serial.println("ESP32-S3 + MPU6050 + Hall + WebSocket");
+  Serial.println("======================================");
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(400000);
+
+  Serial.print("SDA GPIO: ");
+  Serial.println(SDA_PIN);
+  Serial.print("SCL GPIO: ");
+  Serial.println(SCL_PIN);
+
+  pinMode(HALL_PIN, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(HALL_PIN), hallISR, FALLING);
+
+  Serial.print("Hall GPIO: ");
+  Serial.println(HALL_PIN);
+
+  if (!checkMPU6050()) {
+    Serial.println("ERROR: No se detecta MPU6050 en 0x68.");
+    Serial.println("Revise VCC, GND, SDA y SCL.");
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  Serial.println("MPU6050 detectado.");
+
+  initMPU6050();
+  calibrateMPU6050();
+  resetBlock();
+
+  lastRPMTime = millis();
+
+  setupWiFiAndServer();
+
+  Serial.println();
+  Serial.println("Serial:");
+  Serial.println("t_ms,rpm,rmsX,rmsY,rmsZ,ptpX,ptpY,ptpZ,rmsVector");
+}
+
+// ==================================================
+// LOOP
+// ==================================================
+void loop() {
+  server.handleClient();
+  webSocket.loop();
+
+  updateRPM();
+
+  static unsigned long nextSample = micros();
+
+  if ((long)(micros() - nextSample) >= 0) {
+    nextSample += SAMPLE_PERIOD_US;
+
+    int16_t rawX, rawY, rawZ;
+
+    if (readAccelRaw(rawX, rawY, rawZ)) {
+      float ax = (rawX - offX) / ACCEL_SCALE;
+      float ay = (rawY - offY) / ACCEL_SCALE;
+      float az = (rawZ - offZ) / ACCEL_SCALE;
+
+      if (sampleIndex < BLOCK_N) {
+        blockX[sampleIndex] = ax;
+        blockY[sampleIndex] = ay;
+        blockZ[sampleIndex] = az;
+
+        sampleIndex++;
+      }
+    }
+  }
+
+  if (sampleIndex >= BLOCK_N) {
+    // ==================================================
+    // QUITAR COMPONENTE DC / GRAVEDAD RESIDUAL
+    // Esto evita que una inclinación del MPU6050 aparezca
+    // como vibración.
+    // ==================================================
+    float meanX = 0.0;
+    float meanY = 0.0;
+    float meanZ = 0.0;
+
+    for (uint16_t i = 0; i < BLOCK_N; i++) {
+      meanX += blockX[i];
+      meanY += blockY[i];
+      meanZ += blockZ[i];
+    }
+
+    meanX /= BLOCK_N;
+    meanY /= BLOCK_N;
+    meanZ /= BLOCK_N;
+
+    float minX = 9999.0;
+    float minY = 9999.0;
+    float minZ = 9999.0;
+
+    float maxX = -9999.0;
+    float maxY = -9999.0;
+    float maxZ = -9999.0;
+
+    float sumSqX = 0.0;
+    float sumSqY = 0.0;
+    float sumSqZ = 0.0;
+
+    for (uint16_t i = 0; i < BLOCK_N; i++) {
+      blockX[i] = blockX[i] - meanX;
+      blockY[i] = blockY[i] - meanY;
+      blockZ[i] = blockZ[i] - meanZ;
+
+      if (blockX[i] < minX) minX = blockX[i];
+      if (blockX[i] > maxX) maxX = blockX[i];
+
+      if (blockY[i] < minY) minY = blockY[i];
+      if (blockY[i] > maxY) maxY = blockY[i];
+
+      if (blockZ[i] < minZ) minZ = blockZ[i];
+      if (blockZ[i] > maxZ) maxZ = blockZ[i];
+
+      sumSqX += blockX[i] * blockX[i];
+      sumSqY += blockY[i] * blockY[i];
+      sumSqZ += blockZ[i] * blockZ[i];
+    }
+
+    lastRmsX = sqrt(sumSqX / BLOCK_N);
+    lastRmsY = sqrt(sumSqY / BLOCK_N);
+    lastRmsZ = sqrt(sumSqZ / BLOCK_N);
+
+    lastPtpX = maxX - minX;
+    lastPtpY = maxY - minY;
+    lastPtpZ = maxZ - minZ;
+
+    lastRmsVector = sqrt(
+      (lastRmsX * lastRmsX) +
+      (lastRmsY * lastRmsY) +
+      (lastRmsZ * lastRmsZ)
+    );
+
+    String payload = makeJSON();
+    webSocket.broadcastTXT(payload);
+
+    Serial.print(millis());
+    Serial.print(",");
+    Serial.print(lastRPM, 2);
+    Serial.print(",");
+    Serial.print(lastRmsX, 5);
+    Serial.print(",");
+    Serial.print(lastRmsY, 5);
+    Serial.print(",");
+    Serial.print(lastRmsZ, 5);
+    Serial.print(",");
+    Serial.print(lastPtpX, 5);
+    Serial.print(",");
+    Serial.print(lastPtpY, 5);
+    Serial.print(",");
+    Serial.print(lastPtpZ, 5);
+    Serial.print(",");
+    Serial.println(lastRmsVector, 5);
+
+    resetBlock();
+  }
+}
